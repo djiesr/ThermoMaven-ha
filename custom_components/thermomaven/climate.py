@@ -294,8 +294,10 @@ class ThermoMavenClimate(CoordinatorEntity, ClimateEntity):
         # Get probe color (bright/dark)
         probe_color = self._get_probe_color()
         
-        # Convert temperature to tenths
-        temp_tenths = int(temperature * 10)
+        # Convert temperature to tenths. The device only keeps whole °F and
+        # truncates the decimal (62°C = 143.6°F was stored as 143°F = 61.7°C),
+        # so round to the nearest whole °F first.
+        temp_tenths = int(round(temperature)) * 10
         
         # Send command via MQTT
         success = await self._api.async_set_probe_temperature(
@@ -332,7 +334,7 @@ class ThermoMavenClimate(CoordinatorEntity, ClimateEntity):
                 device_id=str(self._device.get("deviceId")),
                 device_type=self._device.get("deviceModel", "WT02"),
                 probe_color=probe_color,
-                target_temperature=int(target_temp * 10)
+                target_temperature=int(round(target_temp)) * 10
             )
         elif hvac_mode == HVACMode.OFF:
             # Stop cooking
