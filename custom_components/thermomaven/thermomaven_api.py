@@ -58,6 +58,12 @@ class ThermoMavenAPI:
         self.mqtt_config = None
         self.coordinator = None
         self._latest_mqtt_data = None
+        self._device_list = []  # Dedicated storage for the MQTT device list, so later
+                                 # messages (e.g. status:report) don't overwrite it and
+                                 # break pubTopic lookup (see _get_device_pub_topic).
+        self._device_status: dict[str, dict] = {}  # device_id -> latest status:report cmdData,
+                                                     # used to recover cookUuid/cookingMode/startClient
+                                                     # when building a cooking:action command.
         
         # Fichiers temporaires pour les certificats
         self.cert_files = []
@@ -213,6 +219,7 @@ class ThermoMavenAPI:
         # Reset flag and latest data to wait for fresh device list
         self._mqtt_device_list_received = False
         self._latest_mqtt_data = None  # Effacer les anciennes données MQTT
+        self._device_list = []
         _LOGGER.debug("🔄 Reset MQTT flag and data, waiting for fresh device list...")
         
         # Check if MQTT is already running (reload case)
@@ -371,6 +378,11 @@ class ThermoMavenAPI:
                 devices = cmd_data.get("devices", [])
                 _LOGGER.debug("Device list updated via MQTT: %d devices found", len(devices))
                 
+                # Store separately from _latest_mqtt_data, which gets overwritten by
+                # every subsequent message (status:report, etc.) and would otherwise
+                # make _get_device_pub_topic fall back to a guessed topic.
+                self._device_list = devices
+                
                 # Marquer que la liste MQTT a été reçue
                 self._mqtt_device_list_received = True
                 _LOGGER.debug("✅ MQTT device list received and processed")
@@ -414,6 +426,11 @@ class ThermoMavenAPI:
                 _LOGGER.debug("🌡️ Temperature update: Device %s = %s (Battery: %s%%)", 
                            device_id, temp, cmd_data.get("batteryValue", "?"))
                 
+                # Store per-probe state so write commands can recover cookUuid/
+                # cookingMode/startClient (see _get_probe_state / async_send_command).
+                if device_id:
+                    self._device_status[str(device_id)] = cmd_data
+                
                 # Store the status report data for the coordinator to use
                 if self.coordinator:
                     _LOGGER.debug("Triggering coordinator refresh for temperature update")
@@ -446,191 +463,149 @@ class ThermoMavenAPI:
         except Exception as err:
             _LOGGER.error("Failed to trigger device sync: %s", err)
 
+    def _get_probe_state(self, device_id: str, probe_color: str) -> dict:
+        """Get the last known MQTT status for a specific probe, or {} if unknown."""
+        cmd_data = self._device_status.get(str(device_id), {})
+        for probe in cmd_data.get("probes", []):
+            if probe.get("probeColor") == probe_color:
+                return probe
+        return {}
+
+    async def async_send_command(self, device_id: str, cmd_type: str, cmd_data: dict) -> dict:
+        """Send a write command via the REST command channel.
+
+        MQTT here is receive-only (status reports + command receipts). The
+        broker's IoT policy only authorizes this cert to subscribe, not
+        publish, to device topics - any attempt to publish a command gets
+        the client disconnected (reason code 7) within ~100ms. The real app
+        sends commands through this REST endpoint instead; the device then
+        executes it and reports the result back over MQTT as
+        device:cmd:receipt (see _on_mqtt_message).
+        """
+        cmd_id = str(uuid.uuid4()).replace("-", "")
+        body = {
+            "deviceId": str(device_id),
+            "deviceType": "thermometer",
+            "cmdType": cmd_type,
+            "cmdId": cmd_id,
+            "cmdData": cmd_data,
+        }
+        return await self._async_request("POST", "/app/command/send", body)
+
     async def async_set_probe_temperature(
         self, device_id: str, device_type: str, probe_color: str, target_temperature: int
     ) -> bool:
-        """Set target temperature for a probe via MQTT.
+        """Set target temperature for a probe.
+
+        There is no standalone "modify settings" action in the real protocol -
+        cookingAction=1 (START) is also how the app mutates the target of an
+        already-running cook, keyed by reusing that cook's cookUuid. If the
+        probe isn't currently cooking, this starts a fresh cook at this target.
         
         Args:
             device_id: Device ID
-            device_type: Device model (e.g., "WT02")
-            probe_color: Probe color ("bright" or "dark")
+            device_type: Device model (e.g., "WT10")
+            probe_color: Probe color identifier (e.g. "probe1")
             target_temperature: Target temperature in tenths of degrees F (e.g., 650 = 65.0°F)
         
         Returns:
-            True if command was published successfully
+            True if the command was accepted by the server
         """
-        if not self.mqtt_client:
-            _LOGGER.error("MQTT client not initialized")
-            return False
-        
-        # Get device topics from latest MQTT data
-        pub_topic = self._get_device_pub_topic(device_id)
-        if not pub_topic:
-            _LOGGER.error("No publish topic found for device %s", device_id)
-            return False
-        
-        # Build command
+        probe_state = self._get_probe_state(device_id, probe_color)
         cmd_data = {
             "probeColor": probe_color,
-            "cookingAction": 3,  # 3 = modify settings
-            "setParams": [
-                {
-                    "setTemperature": target_temperature
-                }
-            ]
+            "cookingAction": 1,
+            "cookingMode": probe_state.get("cookingMode", "manual"),
+            "cookUuid": probe_state.get("cookUuid") or str(uuid.uuid4()).replace("-", ""),
+            "startClient": probe_state.get("startClient", "android"),
+            "setParams": [{"setTemperature": target_temperature}],
         }
-        
-        message = {
-            "cmdType": "WT:probe:control",
-            "cmdData": cmd_data,
-            "cmdId": str(uuid.uuid4()).replace("-", ""),
-            "deviceId": device_id,
-            "deviceType": device_type,
-            "userId": str(self.user_id),
-            "appVersion": "1804"
+        # When mutating a cook started on the device itself, the app sends
+        # cookingData: null instead of an object.
+        cmd_data["cookingData"] = None if probe_state.get("startClient") == "device" else {
+            "dataType": "manual", "dataId": "", "dataName": "Manual cook", "dataImgUrl": "",
         }
-        
-        # Publish to MQTT
+
         try:
-            payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
-            _LOGGER.debug("Publishing temperature command to %s: %s", pub_topic, payload)
-            
-            result = await self.hass.async_add_executor_job(
-                self.mqtt_client.publish, pub_topic, payload, 1
-            )
-            
-            if result.rc == 0:
-                _LOGGER.debug("✅ Temperature command published successfully")
+            result = await self.async_send_command(device_id, f"{device_type}:cooking:action", cmd_data)
+            if result.get("code") == "0":
+                _LOGGER.debug("✅ Temperature command sent successfully")
                 return True
-            else:
-                _LOGGER.error("❌ Failed to publish temperature command: %s", result.rc)
-                return False
+            _LOGGER.error("❌ Failed to send temperature command: %s", result)
+            return False
         except Exception as err:
-            _LOGGER.error("Error publishing temperature command: %s", err)
+            _LOGGER.error("Error sending temperature command: %s", err)
             return False
 
     async def async_start_cooking(
         self, device_id: str, device_type: str, probe_color: str, target_temperature: int
     ) -> bool:
-        """Start cooking with target temperature.
+        """Start a fresh cook with target temperature.
         
         Args:
             device_id: Device ID
-            device_type: Device model (e.g., "WT02")
-            probe_color: Probe color ("bright" or "dark")
+            device_type: Device model (e.g., "WT10")
+            probe_color: Probe color identifier (e.g. "probe1")
             target_temperature: Target temperature in tenths of degrees F
         
         Returns:
-            True if command was published successfully
+            True if the command was accepted by the server
         """
-        if not self.mqtt_client:
-            _LOGGER.error("MQTT client not initialized")
-            return False
-        
-        pub_topic = self._get_device_pub_topic(device_id)
-        if not pub_topic:
-            _LOGGER.error("No publish topic found for device %s", device_id)
-            return False
-        
-        # Generate cook UUID
-        cook_uuid = str(uuid.uuid4())
-        
         cmd_data = {
             "probeColor": probe_color,
-            "cookingAction": 1,  # 1 = start
-            "cookUuid": cook_uuid,
+            "cookingAction": 1,
+            "cookingMode": "manual",
+            "cookUuid": str(uuid.uuid4()).replace("-", ""),
             "startClient": "android",
-            "cookingState": "cooking",
-            "setParams": [
-                {
-                    "setTemperature": target_temperature
-                }
-            ]
+            "setParams": [{"setTemperature": target_temperature}],
+            "cookingData": {"dataType": "manual", "dataId": "", "dataName": "Manual cook", "dataImgUrl": ""},
         }
-        
-        message = {
-            "cmdType": "WT:probe:control",
-            "cmdData": cmd_data,
-            "cmdId": str(uuid.uuid4()).replace("-", ""),
-            "deviceId": device_id,
-            "deviceType": device_type,
-            "userId": str(self.user_id),
-            "appVersion": "1804"
-        }
-        
+
         try:
-            payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
-            _LOGGER.debug("Publishing start cooking command to %s", pub_topic)
-            
-            result = await self.hass.async_add_executor_job(
-                self.mqtt_client.publish, pub_topic, payload, 1
-            )
-            
-            if result.rc == 0:
-                _LOGGER.debug("✅ Start cooking command published successfully")
+            result = await self.async_send_command(device_id, f"{device_type}:cooking:action", cmd_data)
+            if result.get("code") == "0":
+                _LOGGER.debug("✅ Start cooking command sent successfully")
                 return True
-            else:
-                _LOGGER.error("❌ Failed to publish start cooking command: %s", result.rc)
-                return False
+            _LOGGER.error("❌ Failed to send start cooking command: %s", result)
+            return False
         except Exception as err:
-            _LOGGER.error("Error publishing start cooking command: %s", err)
+            _LOGGER.error("Error sending start cooking command: %s", err)
             return False
 
     async def async_stop_cooking(
         self, device_id: str, device_type: str, probe_color: str
     ) -> bool:
         """Stop cooking.
+
+        Per the real protocol, STOP can report executeResult: "success" while
+        silently no-op'ing if the probe is still inserted/docked - the cook
+        only actually ends once the probe is physically removed. That's
+        expected device behavior, not a bug here.
         
         Args:
             device_id: Device ID
-            device_type: Device model (e.g., "WT02")
-            probe_color: Probe color ("bright" or "dark")
+            device_type: Device model (e.g., "WT10")
+            probe_color: Probe color identifier (e.g. "probe1")
         
         Returns:
-            True if command was published successfully
+            True if the command was accepted by the server
         """
-        if not self.mqtt_client:
-            _LOGGER.error("MQTT client not initialized")
-            return False
-        
-        pub_topic = self._get_device_pub_topic(device_id)
-        if not pub_topic:
-            _LOGGER.error("No publish topic found for device %s", device_id)
-            return False
-        
+        probe_state = self._get_probe_state(device_id, probe_color)
         cmd_data = {
             "probeColor": probe_color,
-            "cookingAction": 2,  # 2 = stop/pause
-            "cookingState": "ready"
+            "cookingAction": 2,
+            "cookUuid": probe_state.get("cookUuid", ""),
         }
-        
-        message = {
-            "cmdType": "WT:probe:control",
-            "cmdData": cmd_data,
-            "cmdId": str(uuid.uuid4()).replace("-", ""),
-            "deviceId": device_id,
-            "deviceType": device_type,
-            "userId": str(self.user_id),
-            "appVersion": "1804"
-        }
-        
+
         try:
-            payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
-            _LOGGER.debug("Publishing stop cooking command to %s", pub_topic)
-            
-            result = await self.hass.async_add_executor_job(
-                self.mqtt_client.publish, pub_topic, payload, 1
-            )
-            
-            if result.rc == 0:
-                _LOGGER.debug("✅ Stop cooking command published successfully")
+            result = await self.async_send_command(device_id, f"{device_type}:cooking:action", cmd_data)
+            if result.get("code") == "0":
+                _LOGGER.debug("✅ Stop cooking command sent successfully")
                 return True
-            else:
-                _LOGGER.error("❌ Failed to publish stop cooking command: %s", result.rc)
-                return False
+            _LOGGER.error("❌ Failed to send stop cooking command: %s", result)
+            return False
         except Exception as err:
-            _LOGGER.error("Error publishing stop cooking command: %s", err)
+            _LOGGER.error("Error sending stop cooking command: %s", err)
             return False
 
     def _get_device_pub_topic(self, device_id: str) -> str | None:
@@ -642,38 +617,33 @@ class ThermoMavenAPI:
         Returns:
             Publish topic string or None if not found
         """
-        if not self._latest_mqtt_data:
-            _LOGGER.warning("No MQTT data available for pub topic detection")
+        if not self._device_list:
+            _LOGGER.warning("No MQTT device list available for pub topic detection")
             return None
         
-        # Check if we have device list data
-        if self._latest_mqtt_data.get("cmdType") == "user:device:list":
-            cmd_data = self._latest_mqtt_data.get("cmdData", {})
-            devices = cmd_data.get("devices", [])
-            
-            for device in devices:
-                if str(device.get("deviceId")) == str(device_id):
-                    # Check for pubTopics first
-                    pub_topics = device.get("pubTopics", [])
-                    if pub_topics:
-                        _LOGGER.debug("Found pubTopic for device %s: %s", device_id, pub_topics[0])
-                        return pub_topics[0]
-                    
-                    # Fallback: construct from subTopic pattern
-                    sub_topics = device.get("subTopics", [])
-                    if sub_topics:
-                        # Format: app/WT10/216510650012434433/sub → app/WT10/216510650012434433/pub
-                        sub_topic = sub_topics[0]
-                        pub_topic = sub_topic.replace("/sub", "/pub")
-                        _LOGGER.debug("Constructed pubTopic from subTopic for device %s: %s", device_id, pub_topic)
-                        return pub_topic
-                    
-                    # Last fallback: device model pattern
-                    device_model = device.get("deviceModel")
-                    if device_model:
-                        pub_topic = f"app/{device_model}/{device_id}/pub"
-                        _LOGGER.debug("Constructed pubTopic from model for device %s: %s", device_id, pub_topic)
-                        return pub_topic
+        for device in self._device_list:
+            if str(device.get("deviceId")) == str(device_id):
+                # Check for pubTopics first
+                pub_topics = device.get("pubTopics", [])
+                if pub_topics:
+                    _LOGGER.debug("Found pubTopic for device %s: %s", device_id, pub_topics[0])
+                    return pub_topics[0]
+                
+                # Fallback: construct from subTopic pattern
+                sub_topics = device.get("subTopics", [])
+                if sub_topics:
+                    # Format: app/WT10/216510650012434433/sub → app/WT10/216510650012434433/pub
+                    sub_topic = sub_topics[0]
+                    pub_topic = sub_topic.replace("/sub", "/pub")
+                    _LOGGER.debug("Constructed pubTopic from subTopic for device %s: %s", device_id, pub_topic)
+                    return pub_topic
+                
+                # Last fallback: device model pattern
+                device_model = device.get("deviceModel")
+                if device_model:
+                    pub_topic = f"app/{device_model}/{device_id}/pub"
+                    _LOGGER.debug("Constructed pubTopic from model for device %s: %s", device_id, pub_topic)
+                    return pub_topic
         
         # Ultimate fallback: standard format (may not work for all models)
         fallback_topic = f"app/device/{device_id}/pub"
