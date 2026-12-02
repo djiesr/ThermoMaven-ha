@@ -9,6 +9,7 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN, CONF_REGION
@@ -127,6 +128,12 @@ class ThermoMavenDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER,
             name=DOMAIN,
             update_interval=timedelta(seconds=300),  # 5 minutes (MQTT is primary)
+            # The default request-refresh debouncer has a 10s cooldown. The
+            # device streams status:report pushes every ~2s while active, so
+            # the default left every other push waiting up to 10s to actually
+            # reach the coordinator. 1s keeps updates close to the device's
+            # own push cadence without hammering the API fallback fetch.
+            request_refresh_debouncer=Debouncer(hass, _LOGGER, cooldown=1.0, immediate=True),
         )
 
     async def _async_update_data(self):
@@ -375,6 +382,14 @@ class ThermoMavenDataUpdateCoordinator(DataUpdateCoordinator):
                     else:
                         _LOGGER.warning("❌ Cannot update device %s: device_id=%s, devices=%s", 
                                        device_id, device_id, len(devices) if devices else 0)
+                elif previous_devices:
+                    # mqtt_data is something else entirely (e.g. device:cmd:receipt,
+                    # now that the REST write path makes these arrive reliably).
+                    # It carries no device/status data - fall back to the previous
+                    # merged list so this refresh doesn't drop lastStatusCmd for
+                    # every device until the next status:report comes in.
+                    _LOGGER.debug("MQTT cmdType %s carries no device data, keeping previous device list", mqtt_data.get("cmdType"))
+                    devices = previous_devices
             
             # Si on n'a pas de données d'appareils mais qu'on en avait avant, les conserver
             if not devices and previous_devices:

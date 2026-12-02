@@ -116,7 +116,13 @@ class ThermoMavenClimate(CoordinatorEntity, ClimateEntity):
     )
     _attr_preset_modes = PRESET_MODES
     _attr_min_temp = 32  # 0°C
-    _attr_max_temp = 572  # 300°C
+    # The real API enforces a hard server-side cap of 212.0°F (2120 tenths)
+    # on setParams[0].setTemperature - confirmed live via a REST 400:
+    # "Invalid Parameter: $.setParams[0].setTemperature: must have a maximum
+    # value of 2120". Anything above this used to just silently fail/disconnect
+    # under the old MQTT-publish approach; now it fails cleanly, but the slider
+    # should not offer values the device will reject in the first place.
+    _attr_max_temp = 212
     _attr_target_temperature_step = 1
 
     def __init__(self, coordinator, api, device, probe_num, entry_id):
@@ -354,7 +360,6 @@ class ThermoMavenClimate(CoordinatorEntity, ClimateEntity):
         await self.async_set_hvac_mode(HVACMode.OFF)
 
     def _get_probe_color(self) -> str:
-        """Get probe color (bright/dark) based on probe number."""
-        # Odd numbered probes are "bright", even are "dark"
-        return "bright" if self._probe_num % 2 == 1 else "dark"
+        """Get the probeColor identifier for this probe (e.g. "probe1")."""
+        return f"probe{self._probe_num}"
 
