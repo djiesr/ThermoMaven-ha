@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.1] - 2026-12-02
+
+### Fix: commands from Home Assistant never reached the thermometer
+
+#### Problem
+- Setting a target temperature (or starting/stopping a cook) from Home Assistant did nothing on the device. The log then filled with "Unexpected MQTT disconnection: 7", repeating every ~1.5 s.
+- The MQTT certificate issued to the integration can only subscribe. The broker disconnects the client as soon as it publishes anything, so every command triggered the disconnect loop.
+
+#### Fix
+- Commands are now sent through the REST endpoint `POST /app/command/send`, like the official app. MQTT is used only to receive status updates and command receipts.
+- Changing the target temperature of a running cook reuses that cook's `cookUuid`.
+- `probeColor` is now `probe1`, `probe2`, etc. (was `bright`/`dark`).
+- Maximum target temperature is now 212 °F (100 °C), the limit enforced by the server.
+- Status updates reach Home Assistant faster (refresh debounce lowered from 10 s to 1 s).
+- Fixes [Issue #12](https://github.com/djiesr/ThermoMaven-ha/issues/12) and the write-triggered case of [Issue #8](https://github.com/djiesr/ThermoMaven-ha/issues/8). Thanks @Grey-Lancaster ([PR #13](https://github.com/djiesr/ThermoMaven-ha/pull/13)).
+
+### Fix: Celsius target temperature landed slightly below the requested value
+- The device only keeps whole degrees Fahrenheit and dropped the decimal: 62 °C (143.6 °F) was stored as 143 °F (61.7 °C).
+- The target is now rounded to the nearest whole °F before sending: 62 °C is stored as 144 °F (62.2 °C). Fahrenheit users are not affected.
+
+### Fix: deprecated climate temperature properties
+- The climate entity now uses the native temperature properties, removing the warnings about Home Assistant 2027.11. Thanks @PESHian ([PR #10](https://github.com/djiesr/ThermoMaven-ha/pull/10)).
+
+#### Tested
+- ThermoMaven G1 (WT10), Home Assistant 2026.11, in Celsius: target temperature changes from 0 to 100 °C were applied on the device, with no MQTT disconnection.
+
 ## [1.5.0] - 2026-11-23
 
 ### Fix: per-probe area and ambient sensors
