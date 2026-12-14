@@ -70,6 +70,8 @@ async def async_setup_entry(
         await asyncio.sleep(0.5)
     
     entities_to_add = []
+    # Devices whose sensors have already been added to Home Assistant.
+    added_device_ids: set[str] = set()
     
     async def add_devices():
         """Add devices."""
@@ -87,6 +89,11 @@ async def async_setup_entry(
             if not device_id or device_id == "None":
                 _LOGGER.warning("Skipping device with invalid deviceId: %s", device.get("deviceName"))
                 continue
+            
+            # Only build sensors for devices that have not been added yet.
+            if device_id in added_device_ids:
+                continue
+            added_device_ids.add(device_id)
             
             device_model = device.get("deviceModel", "Unknown")
             num_probes = _get_num_probes(device_model)
@@ -172,8 +179,21 @@ async def async_setup_entry(
                     except Exception as e:
                         _LOGGER.warning("Failed to restore custom name for %s: %s", entity_id, e)
     
-    # Register callback for future device additions
-    coordinator.async_add_listener(lambda: hass.async_create_task(add_devices()))
+    # Do not keep the initial entities around.
+    entities_to_add.clear()
+
+    async def _add_new_devices():
+        """Add sensors for devices that appear after setup."""
+        await add_devices()
+        if entities_to_add:
+            new_entities = list(entities_to_add)
+            entities_to_add.clear()
+            async_add_entities(new_entities, update_before_add=True)
+
+    # Register callback for future device additions; dropped when the entry unloads.
+    entry.async_on_unload(
+        coordinator.async_add_listener(lambda: hass.async_create_task(_add_new_devices()))
+    )
     
     _LOGGER.debug("✅ Sensor setup complete")
 
